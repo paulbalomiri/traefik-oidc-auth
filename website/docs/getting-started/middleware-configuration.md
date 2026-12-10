@@ -191,6 +191,7 @@ By using Go-Templates you have access to the following attributes:
 | `{{ .accessToken }}` | The OAuth Access Token. The access token gets renewed automatically after `TokenRenewalThreshold` percent of it's lifetime has passed. This means that when sending this token upstream, it is still valid for at least `1 - TokenRenewalThreshold` percent of it's lifetime. |
 | `{{ .idToken }}` | The OAuth Id Token |
 | `{{ .refreshToken }}` | The OAuth Refresh Token |
+| `{{ .sessionId }}` | The id of the session. A session gets it when its login completes and keeps it when its tokens are renewed; a new login gets a new one. It is empty for a request that is authenticated by the `AuthorizationHeader` or the `AuthorizationCookie`. |
 | `{{ .claims.* }}` | Replace `*` with the name or path to your desired claim. If `UseClaimsFromUserInfo` is enabled, the claims from the `userinfo_endpoint` are merged directly into the token claims and accessible via `{{ .claims.* }}`. |
 
 :::info
