@@ -2,6 +2,7 @@ package src
 
 // The tests of this fork's change: a header's template reads the id of the session as sessionId. A session gets
 // its id when its login completes, and a token refresh keeps it. A request that brings its own bearer has none.
+// A header whose value comes out empty is taken off the request.
 
 import (
 	"context"
@@ -177,5 +178,19 @@ func TestSessionId_IsEmptyForARequestThatBringsItsOwnBearer(t *testing.T) {
 				t.Fatalf("the upstream is given the Session %q, expected an empty id", got)
 			}
 		})
+	}
+}
+
+// A request that brings its own bearer has no Session-Id behind the plugin, whatever it came with.
+func TestAttachHeaders_AHeaderWhoseValueComesOutEmptyIsTakenOffTheRequest(t *testing.T) {
+	test := newSessionIdTest(t)
+	req := requestTo("/page")
+	req.Header.Set("Authorization", "Bearer access-token")
+	req.Header.Set("Session-Id", "the-callers-own")
+
+	test.serve(t, req)
+
+	if got, ok := test.upstream.Header["Session-Id"]; ok {
+		t.Fatalf("the upstream is given the Session-Id %q, expected none", got)
 	}
 }

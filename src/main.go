@@ -287,6 +287,11 @@ func (toa *TraefikOidcAuth) attachHeaders(req *http.Request, session *session.Se
 				var renderedValue bytes.Buffer
 				err := header.Template.Execute(&renderedValue, evalContext)
 
+				if err == nil && renderedValue.Len() == 0 {
+					req.Header.Del(header.Name)
+					continue
+				}
+
 				if err == nil {
 					req.Header.Set(header.Name, renderedValue.String())
 				} else {
