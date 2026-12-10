@@ -263,6 +263,13 @@ func (toa *TraefikOidcAuth) attachHeaders(req *http.Request, session *session.Se
 		evalContext["idToken"] = session.IdToken
 		evalContext["refreshToken"] = session.RefreshToken
 
+		// The id a login gave the session. A request that brings its own bearer has no session of a login.
+		sessionId := session.Id
+		if sessionId == "AuthorizationHeader" || sessionId == "AuthorizationCookie" {
+			sessionId = ""
+		}
+		evalContext["sessionId"] = sessionId
+
 		for _, header := range toa.Config.Headers {
 			if isPublicRoute && header.IncludeWhen != "Always" && header.IncludeWhen != "Public" {
 				continue
