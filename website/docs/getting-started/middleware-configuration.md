@@ -180,7 +180,7 @@ So instead of `Name: "my:zitadel:grants"`, use `Name: "['my:zitadel:grants']"`.
 | Name          | Required           | Type     | Default    | Description                                                                                                                                                      |
 |---------------|--------------------|----------|------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `Name`        | yes                | `string` | *none*     | The name of the header which should be added to the upstream request.                                                                                            |
-| `Value`       | if `Values` absent | `string` | *none*     | The value of the header, which can use [Go-Templates](https://pkg.go.dev/text/template). Please see the info below.                                              |
+| `Value`       | if `Values` absent | `string` | *none*     | The value of the header, which can use [Go-Templates](https://pkg.go.dev/text/template). Please see the info below. A value that evaluates to an empty string removes the header from the upstream request. |
 | `Values`      | if `Value` absent  | `string` | *none*     | The values of the header, which can use [Go-Templates](https://pkg.go.dev/text/template). Should evaluate to valid json array of strings.                        |
 | `IncludeWhen` | no                 | `string` | Authorized | Whether the header is sent to public routes or if `UnauthorizedBehavior` is set to `Forward`. Available options are `Always`, `Authorized`, `Public`, `Forward`. |
 
