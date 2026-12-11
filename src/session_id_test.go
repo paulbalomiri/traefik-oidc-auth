@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"strings"
 	"testing"
 
 	"github.com/paulbalomiri/traefik-oidc-auth/src/config"
@@ -87,8 +86,7 @@ func (test *sessionIdTest) login(t *testing.T) []*http.Cookie {
 // the cookies the browser is given.
 func (test *sessionIdTest) loginFrom(t *testing.T, cookies []*http.Cookie, target string) []*http.Cookie {
 	t.Helper()
-	started := test.startLogin(t, requestOf(cookies, target))
-	return test.finishLogin(t, cookiesAfter(cookies, started), started)
+	return test.finishLogin(t, cookies, test.startLogin(t, requestOf(cookies, target)))
 }
 
 // startLogin sends a request to the login address through the plugin. It answers the plugin's response, which
@@ -116,10 +114,11 @@ func (test *sessionIdTest) callback(t *testing.T, cookies []*http.Cookie, sent *
 	return rw
 }
 
-// finishLogin completes, at the callback, the login a response sends a browser to the provider with, in the
-// browser that holds these cookies. It answers the cookies the browser holds then.
+// finishLogin completes, at the callback, the login a response sends the browser that holds these cookies to the
+// provider with. It answers the cookies the browser holds then.
 func (test *sessionIdTest) finishLogin(t *testing.T, cookies []*http.Cookie, started *httptest.ResponseRecorder) []*http.Cookie {
 	t.Helper()
+	cookies = cookiesAfter(cookies, started)
 	rw := test.callback(t, cookies, started, "code=abc")
 	if rw.Code != http.StatusFound {
 		t.Fatalf("callback status=%d body=%s", rw.Code, rw.Body.String())
@@ -131,18 +130,13 @@ func (test *sessionIdTest) finishLogin(t *testing.T, cookies []*http.Cookie, sta
 // answers the ones it holds after a response: the ones it held, with the ones the response gives it in the
 // place of those of their names.
 func cookiesAfter(cookies []*http.Cookie, rw *httptest.ResponseRecorder) []*http.Cookie {
-	held := []*http.Cookie{}
-	for _, cookie := range cookies {
-		if findCookie(rw, cookie.Name) == nil {
-			held = append(held, cookie)
-		}
-	}
 	for _, cookie := range rw.Result().Cookies() {
+		cookies = cookiesWithout(cookies, cookie.Name)
 		if cookie.MaxAge >= 0 {
-			held = append(held, cookie)
+			cookies = append(cookies, cookie)
 		}
 	}
-	return held
+	return cookies
 }
 
 // cookiesWithout answers the cookies a browser holds, less the one of this name.
@@ -242,33 +236,17 @@ func TestSessionId_ALoginOfTheBrowserThatBringsTheSessionKeepsIt(t *testing.T) {
 	}
 }
 
-// Where the callback is on another host, the login goes there first and to the provider from there.
-func TestSessionId_ALoginThroughTheCallbackKeepsIt(t *testing.T) {
-	test := newSessionIdTest(t)
-	cookies := test.login(t)
-	before := test.sessionId(t, cookies)
-	test.toa.CallbackURL = &url.URL{Scheme: "https", Host: "auth.example.com", Path: "/oidc/callback"}
-
-	first := test.startLogin(t, requestOf(cookies, "/login"))
-	if location := first.Header().Get("Location"); !strings.HasPrefix(location, "https://auth.example.com/oidc/callback?") {
-		t.Fatalf("expected the login to go to the callback first, got %q", location)
-	}
-	second := test.callback(t, cookies, first, "")
-	after := test.sessionId(t, test.finishLogin(t, cookiesAfter(cookies, second), second))
-
-	if after != before {
-		t.Fatalf("the session's id is %q after the login, expected the one from before it, %q", after, before)
-	}
-}
-
-// The callback starts a login anew where the provider's own login had expired, and where the browser no longer
-// holds the binding the login was started with. The browser still brings its session there.
-func TestSessionId_ALoginTheCallbackRestartsKeepsIt(t *testing.T) {
+// The callback passes a login on where the login goes through it first, because it is on another host, and where
+// it starts the login anew: the provider's own login had expired, or the browser no longer holds the binding the
+// login was started with. The browser brings its session there.
+func TestSessionId_ALoginTheCallbackPassesOnKeepsIt(t *testing.T) {
 	cases := []struct {
-		name          string
-		lostBinding   bool // the browser no longer holds the binding the login was started with
-		atTheCallback string
+		name               string
+		throughTheCallback bool // the callback is on another host
+		lostBinding        bool // the browser no longer holds the binding the login was started with
+		atTheCallback      string
 	}{
+		{name: "it goes through the callback first", throughTheCallback: true},
 		{name: "the provider's login had expired", atTheCallback: "error=temporarily_unavailable&error_description=authentication_expired"},
 		{name: "the browser lost the binding", lostBinding: true, atTheCallback: "code=abc"},
 	}
@@ -278,13 +256,16 @@ func TestSessionId_ALoginTheCallbackRestartsKeepsIt(t *testing.T) {
 			test := newSessionIdTest(t)
 			cookies := test.login(t)
 			before := test.sessionId(t, cookies)
+			if tc.throughTheCallback {
+				test.toa.CallbackURL = &url.URL{Scheme: "https", Host: "auth.example.com", Path: "/oidc/callback"}
+			}
 
 			started := test.startLogin(t, requestOf(cookies, "/login"))
 			if tc.lostBinding {
 				cookies = cookiesWithout(cookies, getBrowserBindingCookieName(test.toa.Config))
 			}
-			restarted := test.callback(t, cookies, started, tc.atTheCallback)
-			after := test.sessionId(t, test.finishLogin(t, cookiesAfter(cookies, restarted), restarted))
+			passedOn := test.callback(t, cookies, started, tc.atTheCallback)
+			after := test.sessionId(t, test.finishLogin(t, cookies, passedOn))
 
 			if after != before {
 				t.Fatalf("the session's id is %q after the login, expected the one from before it, %q", after, before)
@@ -326,7 +307,8 @@ func TestSessionId_TwoBrowsersOfOneSubjectStepUpEachOnItsOwn(t *testing.T) {
 }
 
 // A login keeps the id of a session only in the browser that holds the session. Where another browser of the
-// same subject takes a login over from the one that started it, its session gets an id of its own.
+// same subject takes a login over from the one that started it, its session gets an id of its own, whether that
+// browser has a session of its own or none.
 func TestSessionId_ALoginAnotherBrowserTakesOverMakesANewOne(t *testing.T) {
 	cases := []struct {
 		name               string
@@ -337,25 +319,53 @@ func TestSessionId_ALoginAnotherBrowserTakesOverMakesANewOne(t *testing.T) {
 		{name: "where the provider's login had expired", atTheCallback: "error=temporarily_unavailable&error_description=authentication_expired"},
 		{name: "with the provider's answer", atTheCallback: "code=abc"},
 	}
+	others := []struct {
+		name     string
+		loggedIn bool
+	}{
+		{name: "a browser with a session of its own", loggedIn: true},
+		{name: "a browser without a session"},
+	}
 
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			test := newSessionIdTest(t)
-			cookies := test.login(t)
-			before := test.sessionId(t, cookies)
-			other := test.login(t)
-			if tc.throughTheCallback {
-				test.toa.CallbackURL = &url.URL{Scheme: "https", Host: "auth.example.com", Path: "/oidc/callback"}
-			}
+		for _, another := range others {
+			t.Run(tc.name+"/"+another.name, func(t *testing.T) {
+				test := newSessionIdTest(t)
+				cookies := test.login(t)
+				before := test.sessionId(t, cookies)
+				var other []*http.Cookie
+				if another.loggedIn {
+					other = test.login(t)
+				}
+				if tc.throughTheCallback {
+					test.toa.CallbackURL = &url.URL{Scheme: "https", Host: "auth.example.com", Path: "/oidc/callback"}
+				}
 
-			started := test.startLogin(t, requestOf(cookies, "/login"))
-			passedOn := test.callback(t, other, started, tc.atTheCallback)
-			after := test.sessionId(t, test.finishLogin(t, cookiesAfter(other, passedOn), passedOn))
+				started := test.startLogin(t, requestOf(cookies, "/login"))
+				passedOn := test.callback(t, other, started, tc.atTheCallback)
+				after := test.sessionId(t, test.finishLogin(t, other, passedOn))
 
-			if after == before {
-				t.Fatalf("the other browser's session has the id of the first one's, %q", before)
-			}
-		})
+				if after == before {
+					t.Fatalf("the other browser's session has the id of the first one's, %q", before)
+				}
+			})
+		}
+	}
+}
+
+// A browser that has let go of its session by the time its login completes, as by a logout, gets a session with a
+// new id: a session that is logged out leaves its id to no later one.
+func TestSessionId_ALoginThatCompletesWithoutTheSessionMakesANewOne(t *testing.T) {
+	test := newSessionIdTest(t)
+	cookies := test.login(t)
+	before := test.sessionId(t, cookies)
+
+	started := test.startLogin(t, requestOf(cookies, "/login"))
+	cookies = cookiesWithout(cookies, getSessionCookieName(test.toa.Config))
+	after := test.sessionId(t, test.finishLogin(t, cookies, started))
+
+	if after == before {
+		t.Fatalf("the session has the id of the one the browser had let go of, %q", before)
 	}
 }
 
@@ -378,7 +388,7 @@ func TestSessionId_ALoginOfAnotherSubjectMakesANewOne(t *testing.T) {
 
 	started := test.startLogin(t, requestOf(cookies, "/login"))
 	test.subject = "user-2"
-	after := test.sessionId(t, test.finishLogin(t, cookiesAfter(cookies, started), started))
+	after := test.sessionId(t, test.finishLogin(t, cookies, started))
 
 	if after == before {
 		t.Fatalf("the session of another subject has the id of the one before it, %q", before)
@@ -408,7 +418,7 @@ func TestSessionId_ALoginAfterTheEndOfTheSessionMakesANewOne(t *testing.T) {
 	test.ended = true
 	started := test.startLogin(t, requestOf(cookies, "/login"))
 	test.ended = false
-	after := test.sessionId(t, test.finishLogin(t, cookiesAfter(cookies, started), started))
+	after := test.sessionId(t, test.finishLogin(t, cookies, started))
 
 	if after == before {
 		t.Fatalf("the session has the id of the one that was at its end, %q", before)
@@ -422,7 +432,7 @@ func TestSessionId_ALoginOfARequestThatBringsItsOwnBearerMakesANewOne(t *testing
 	req.Header.Set("Authorization", "Bearer access-token")
 
 	started := test.startLogin(t, req)
-	test.sessionId(t, test.finishLogin(t, cookiesAfter(nil, started), started))
+	test.sessionId(t, test.finishLogin(t, nil, started))
 }
 
 // The tokens a login request had renewed are the session's from then on, whether the login completes or not.

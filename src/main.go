@@ -350,6 +350,8 @@ func (toa *TraefikOidcAuth) handleCallback(rw http.ResponseWriter, req *http.Req
 		return
 	}
 
+	state.Continues = toa.stillBrought(req, state.Continues)
+
 	redirectUrl := state.RedirectUrl
 
 	// The state is encrypted, so it was issued by this middleware, but the url in it may still come from the
@@ -372,7 +374,7 @@ func (toa *TraefikOidcAuth) handleCallback(rw http.ResponseWriter, req *http.Req
 			// already has an SSO session (e.g. another tab logged in meanwhile). A fresh authorization
 			// request completes without a prompt, which is also what keycloak-js does.
 			if idpError == "temporarily_unavailable" && errorDescription == "authentication_expired" && !state.Retried {
-				toa.redirectToProviderAsking(rw, req, redirectUrl, state.IsChallenge, true, state.Scopes, toa.stillBrought(req, state.Continues))
+				toa.redirectToProviderAsking(rw, req, redirectUrl, state.IsChallenge, true, state.Scopes, state.Continues)
 				return
 			}
 
@@ -400,7 +402,7 @@ func (toa *TraefikOidcAuth) handleCallback(rw http.ResponseWriter, req *http.Req
 			// login bound to this browser. At worst, a victim of a forged callback logs in as themselves.
 			if !state.Retried {
 				toa.logger.Log(logging.LevelWarn, "The login wasn't started by this browser. Restarting the login.")
-				toa.redirectToProviderAsking(rw, req, redirectUrl, state.IsChallenge, true, state.Scopes, toa.stillBrought(req, state.Continues))
+				toa.redirectToProviderAsking(rw, req, redirectUrl, state.IsChallenge, true, state.Scopes, state.Continues)
 				return
 			}
 
@@ -518,7 +520,7 @@ func (toa *TraefikOidcAuth) handleCallback(rw http.ResponseWriter, req *http.Req
 			redirectUrl = utils.EnsureAbsoluteUrl(req, toa.Config.PostLogoutRedirectUri)
 		}
 	} else if state.Action == "RedirectThenLogin" {
-		toa.redirectToProviderAsking(rw, req, redirectUrl, state.IsChallenge, false, state.Scopes, toa.stillBrought(req, state.Continues))
+		toa.redirectToProviderAsking(rw, req, redirectUrl, state.IsChallenge, false, state.Scopes, state.Continues)
 		return
 	}
 
@@ -806,10 +808,10 @@ func (toa *TraefikOidcAuth) broughtSession(rw http.ResponseWriter, req *http.Req
 	return brought, &oidc.ContinuedSession{Id: brought.Id, Subject: subject}
 }
 
-// stillBrought returns the session a login goes on with, as the state names it to a callback that passes the
-// login on, where the browser at the callback holds that session, and nil where it does not. The login the
-// callback passes on is bound to the browser at the callback, which need not be the one that started it: another
-// browser, be it of the same subject, has a session and an id of its own.
+// stillBrought returns the session a login goes on with, as its state names it to the callback, where the browser
+// at the callback holds that session, and nil where it does not. That browser need not be the one that started
+// the login, and it may have let go of the session since: another browser, be it of the same subject, has a
+// session and an id of its own, and a session that is logged out leaves its id to no later one.
 func (toa *TraefikOidcAuth) stillBrought(req *http.Request, continues *oidc.ContinuedSession) *oidc.ContinuedSession {
 	if continues == nil {
 		return nil

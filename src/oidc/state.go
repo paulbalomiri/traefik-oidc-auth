@@ -33,8 +33,8 @@ type OidcState struct {
 	// so that the session can keep the list, and so that a login restarted from the callback asks for it again.
 	Scopes string `json:"sc,omitempty"`
 
-	// The session this login goes on with: the one its browser brought to the LoginUri. It is in a state for
-	// the provider only where the request that bound the state to its browser held that session.
+	// The session this login goes on with: the one its browser brought to the LoginUri. The callback follows it
+	// only for a browser that holds that session.
 	Continues *ContinuedSession `json:"co,omitempty"`
 
 	// Set when this login was restarted from the callback, either because the identity provider
