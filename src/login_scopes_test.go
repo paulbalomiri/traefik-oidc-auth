@@ -1,6 +1,7 @@
 package src
 
-// The tests of this fork's change: with AllowLoginScopes the login address takes a scope list, the session keeps
+// The tests of this fork's change: with AllowLoginScopes the login address takes a scope list, which comes on top
+// of the one the session of its browser was asked with (step-up) unless scope_mode says replace. The session keeps
 // the list it was asked with, and a token refresh asks for that list. Without the setting nothing changes.
 
 import (
@@ -72,12 +73,13 @@ func TestLogin_AlwaysAsksForOpenid(t *testing.T) {
 	}
 }
 
+// Neither of the two parameters is read.
 func TestLogin_WithoutTheSettingAsksForTheConfiguredScopes(t *testing.T) {
 	toa := newLoginScopesTestAuth(t)
 	toa.Config.AllowLoginScopes = false
 	rw := httptest.NewRecorder()
 
-	toa.handleLogin(rw, requestTo("/login?scope=openid+admin.cluster"), false, "")
+	toa.handleLogin(rw, requestTo("/login?scope=openid+admin.cluster&scope_mode=add"), false, "")
 
 	if got := scopeAskedFor(t, rw); got != "openid profile" {
 		t.Fatalf("the login asks for %q, expected the configured list", got)
@@ -247,5 +249,73 @@ func TestRefresh_OfASessionWithoutScopesAsksForTheConfiguredScopes(t *testing.T)
 
 	if asked != "refresh_token: openid profile" {
 		t.Fatalf("the refresh asked for %q, expected the configured list", asked)
+	}
+}
+
+// A plugin with the login address and its scopes, as newSessionIdTest makes it.
+func newStepUpTest(t *testing.T) *sessionIdTest {
+	t.Helper()
+	test := newSessionIdTest(t)
+	test.toa.Config.Scopes = []string{"openid", "profile"}
+	test.toa.Config.AllowLoginScopes = true
+	return test
+}
+
+// A login at the login address adds what it asks for to what the session of its browser was asked with (step-up),
+// unless it says replace in scope_mode. A login request that names no scopes asks for the configured ones, and
+// the session of such a login was asked with them.
+func TestLogin_OfABrowserThatBringsASession(t *testing.T) {
+	cases := []struct {
+		name     string
+		session  string // the login address the session was made at
+		target   string
+		expected string
+	}{
+		{name: "adds the scopes of the session", session: "/login?scope=billing", target: "/login?scope=admin.cluster", expected: "openid admin.cluster billing"},
+		{name: "adds them where it says step-up", session: "/login?scope=billing", target: "/login?scope=admin.cluster&scope_mode=step-up", expected: "openid admin.cluster billing"},
+		{name: "adds the configured scopes of the session", session: "/login", target: "/login?scope=admin.cluster", expected: "openid admin.cluster profile"},
+		{name: "adds the scopes of the session to the configured ones", session: "/login?scope=billing", target: "/login", expected: "openid profile billing"},
+		{name: "asks for its own alone where it says replace", session: "/login?scope=billing", target: "/login?scope=admin.cluster&scope_mode=replace", expected: "openid admin.cluster"},
+		{name: "asks for the configured ones alone where it says replace", session: "/login?scope=billing", target: "/login?scope_mode=replace", expected: "openid profile"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			test := newStepUpTest(t)
+			cookies := test.loginFrom(t, nil, tc.session)
+
+			rw := test.startLogin(t, requestOf(cookies, tc.target))
+
+			if got := scopeAskedFor(t, rw); got != tc.expected {
+				t.Fatalf("the login asks for %q, expected %q", got, tc.expected)
+			}
+		})
+	}
+}
+
+// A session that was asked with the configured Scopes goes on following them where its login steps up with no
+// scopes of its own: the login carries no list.
+func TestLogin_StepUpOfTheConfiguredScopesToTheConfiguredScopesCarriesNoList(t *testing.T) {
+	test := newStepUpTest(t)
+	cookies := test.login(t)
+
+	rw := test.startLogin(t, requestOf(cookies, "/login"))
+
+	if got := scopeAskedFor(t, rw); got != "openid profile" {
+		t.Fatalf("the login asks for %q, expected the configured list", got)
+	}
+	if state := decodeStateFromLocation(t, test.toa.Config.Secret, rw.Header().Get("Location")); state.Scopes != "" {
+		t.Fatalf("the login carries the list %q, expected none", state.Scopes)
+	}
+}
+
+func TestLogin_AnUnknownScopeModeIsRefused(t *testing.T) {
+	toa := newLoginScopesTestAuth(t)
+	rw := httptest.NewRecorder()
+
+	toa.handleLogin(rw, requestTo("/login?scope=admin.cluster&scope_mode=add"), false, "")
+
+	if rw.Code != http.StatusBadRequest {
+		t.Fatalf("the login request is answered %d, expected 400: %s", rw.Code, rw.Body.String())
 	}
 }
