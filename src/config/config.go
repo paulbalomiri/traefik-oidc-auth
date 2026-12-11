@@ -30,7 +30,15 @@ type Config struct {
 	// The URL used to start authorization when needed.
 	// All other requests that are not already authorized will return a 401 Unauthorized.
 	// When left empty, all requests can start authorization.
-	LoginUri                    string   `json:"login_uri"`
+	LoginUri string `json:"login_uri"`
+	// With AllowLoginScopes a request to the LoginUri may name the scopes of its login in the query parameter
+	// `scope` (space-separated; `openid` is always asked for). Where the browser brings a session, the login
+	// asks for the scopes that session was asked with as well (`scope_mode=step-up`, which a request that
+	// names no `scope_mode` gets); with `scope_mode=replace` it asks for the ones of the request alone. The
+	// provider then decides, as for every login, which of them this client and this user are given. The
+	// session keeps the list, and a token renewal asks for it again. Off (the default), every login asks for
+	// Scopes.
+	AllowLoginScopes            bool     `json:"allow_login_scopes"`
 	PostLoginRedirectUri        string   `json:"post_login_redirect_uri"`
 	ValidPostLoginRedirectUris  []string `json:"valid_post_login_redirect_uris"`
 	LogoutUri                   string   `json:"logout_uri"`

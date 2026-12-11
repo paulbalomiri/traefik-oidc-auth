@@ -81,14 +81,15 @@ func (toa *TraefikOidcAuth) EnsureOidcDiscovery() error {
 	return nil
 }
 
+// GetAbsoluteCallbackURL returns the callback's address for this request, always as a copy of its own: a caller
+// may add a query to it (the login that goes through the callback does), and the configured address is shared by
+// every request.
 func (toa *TraefikOidcAuth) GetAbsoluteCallbackURL(req *http.Request) *url.URL {
-	if utils.UrlIsAbsolute(toa.CallbackURL) {
-		return toa.CallbackURL
-	} else {
-		abs := *toa.CallbackURL
+	abs := *toa.CallbackURL
+	if !utils.UrlIsAbsolute(toa.CallbackURL) {
 		utils.FillHostSchemeFromRequest(req, &abs)
-		return &abs
 	}
+	return &abs
 }
 
 func (toa *TraefikOidcAuth) isCallbackRequest(req *http.Request) bool {
@@ -262,6 +263,13 @@ func (toa *TraefikOidcAuth) attachHeaders(req *http.Request, session *session.Se
 		evalContext["idToken"] = session.IdToken
 		evalContext["refreshToken"] = session.RefreshToken
 
+		// The id a login gave the session. A request that brings its own bearer has no session of a login.
+		sessionId := ""
+		if isOfALogin(session) {
+			sessionId = session.Id
+		}
+		evalContext["sessionId"] = sessionId
+
 		for _, header := range toa.Config.Headers {
 			if isPublicRoute && header.IncludeWhen != "Always" && header.IncludeWhen != "Public" {
 				continue
@@ -278,6 +286,11 @@ func (toa *TraefikOidcAuth) attachHeaders(req *http.Request, session *session.Se
 			if header.Value != "" {
 				var renderedValue bytes.Buffer
 				err := header.Template.Execute(&renderedValue, evalContext)
+
+				if err == nil && renderedValue.Len() == 0 {
+					req.Header.Del(header.Name)
+					continue
+				}
 
 				if err == nil {
 					req.Header.Set(header.Name, renderedValue.String())
@@ -337,6 +350,8 @@ func (toa *TraefikOidcAuth) handleCallback(rw http.ResponseWriter, req *http.Req
 		return
 	}
 
+	state.Continues = toa.stillBrought(req, state.Continues)
+
 	redirectUrl := state.RedirectUrl
 
 	// The state is encrypted, so it was issued by this middleware, but the url in it may still come from the
@@ -359,7 +374,7 @@ func (toa *TraefikOidcAuth) handleCallback(rw http.ResponseWriter, req *http.Req
 			// already has an SSO session (e.g. another tab logged in meanwhile). A fresh authorization
 			// request completes without a prompt, which is also what keycloak-js does.
 			if idpError == "temporarily_unavailable" && errorDescription == "authentication_expired" && !state.Retried {
-				toa.redirectToProviderWithRetry(rw, req, redirectUrl, state.IsChallenge, true)
+				toa.redirectToProviderAsking(rw, req, redirectUrl, state.IsChallenge, true, state.Scopes, state.Continues)
 				return
 			}
 
@@ -387,7 +402,7 @@ func (toa *TraefikOidcAuth) handleCallback(rw http.ResponseWriter, req *http.Req
 			// login bound to this browser. At worst, a victim of a forged callback logs in as themselves.
 			if !state.Retried {
 				toa.logger.Log(logging.LevelWarn, "The login wasn't started by this browser. Restarting the login.")
-				toa.redirectToProviderWithRetry(rw, req, redirectUrl, state.IsChallenge, true)
+				toa.redirectToProviderAsking(rw, req, redirectUrl, state.IsChallenge, true, state.Scopes, state.Continues)
 				return
 			}
 
@@ -464,7 +479,7 @@ func (toa *TraefikOidcAuth) handleCallback(rw http.ResponseWriter, req *http.Req
 		isAuthorized := isAuthorized(toa.logger, toa.Config.Authorization, claims)
 
 		session := &session.SessionState{
-			Id:                 session.GenerateSessionId(),
+			Id:                 sessionIdOf(state, claims),
 			RefreshedAt:        time.Now(),
 			AccessToken:        token.AccessToken,
 			IdToken:            token.IdToken,
@@ -472,6 +487,7 @@ func (toa *TraefikOidcAuth) handleCallback(rw http.ResponseWriter, req *http.Req
 			IsAuthorized:       isAuthorized,
 			TokenExpiresIn:     token.ExpiresIn,
 			ChallengeAttempted: state.IsChallenge,
+			Scopes:             state.Scopes,
 		}
 
 		toa.storeSessionAndAttachCookie(session, rw)
@@ -504,7 +520,7 @@ func (toa *TraefikOidcAuth) handleCallback(rw http.ResponseWriter, req *http.Req
 			redirectUrl = utils.EnsureAbsoluteUrl(req, toa.Config.PostLogoutRedirectUri)
 		}
 	} else if state.Action == "RedirectThenLogin" {
-		toa.redirectToProvider(rw, req, redirectUrl, state.IsChallenge)
+		toa.redirectToProviderAsking(rw, req, redirectUrl, state.IsChallenge, false, state.Scopes, state.Continues)
 		return
 	}
 
@@ -718,11 +734,175 @@ func (toa *TraefikOidcAuth) handleLogin(rw http.ResponseWriter, req *http.Reques
 		}
 	}
 
-	if toa.needsDoubleRedirect(req) {
-		toa.doubleRedirectToProvider(rw, req, redirectUrl, isChallenge)
-	} else {
-		toa.redirectToProvider(rw, req, redirectUrl, isChallenge)
+	scopes, continues, err := toa.loginTerms(rw, req)
+	if err != nil {
+		toa.logger.Log(logging.LevelError, "%s", err.Error())
+		http.Error(rw, err.Error(), http.StatusBadRequest)
+		return
 	}
+
+	if toa.needsDoubleRedirect(req) {
+		toa.doubleRedirectToProviderAsking(rw, req, redirectUrl, isChallenge, scopes, continues)
+	} else {
+		toa.redirectToProviderAsking(rw, req, redirectUrl, isChallenge, false, scopes, continues)
+	}
+}
+
+// loginTerms returns what a request to the LoginUri settles for its login beside where it returns to: the scopes
+// it asks for (see loginScopes) and the session it goes on with (see sessionIdOf). A login that any other request
+// starts settles neither: a page's own parameters are not ours, and the plugin starts such a login where it has
+// no session for the request, or has one it refuses, which a login of another account answers.
+func (toa *TraefikOidcAuth) loginTerms(rw http.ResponseWriter, req *http.Request) (string, *oidc.ContinuedSession, error) {
+	if toa.Config.LoginUri == "" || !strings.HasPrefix(req.RequestURI, toa.Config.LoginUri) {
+		return "", nil, nil
+	}
+
+	stepUp, err := toa.stepsUp(req)
+	if err != nil {
+		return "", nil, err
+	}
+
+	brought, continues := toa.broughtSession(rw, req)
+
+	return toa.loginScopes(req, brought, stepUp), continues, nil
+}
+
+// stepsUp reports whether a login request asks for the scopes of the session its browser brings on top of its
+// own (`scope_mode=step-up`, which a request that names no mode gets) or for its own alone
+// (`scope_mode=replace`). Any other mode is an error. Without AllowLoginScopes the parameter is not ours.
+func (toa *TraefikOidcAuth) stepsUp(req *http.Request) (bool, error) {
+	mode := req.URL.Query().Get("scope_mode")
+
+	if !toa.Config.AllowLoginScopes || mode == "" || mode == "step-up" {
+		return true, nil
+	}
+
+	if mode == "replace" {
+		return false, nil
+	}
+
+	return false, fmt.Errorf("the scope_mode %q is neither step-up nor replace", mode)
+}
+
+// isOfALogin reports whether a session comes of a login. What the plugin makes for a request that brings its own
+// bearer does not, and is marked by its id.
+func isOfALogin(state *session.SessionState) bool {
+	return state.Id != "AuthorizationHeader" && state.Id != "AuthorizationCookie"
+}
+
+// broughtSession returns the session the browser of a login request brings, where the plugin accepts it, and what
+// names it to the callback for a login that goes on with it. A request that brings its own bearer brings no
+// session. Tokens that were renewed to accept the session are stored with it, as for any other request.
+func (toa *TraefikOidcAuth) broughtSession(rw http.ResponseWriter, req *http.Request) (*session.SessionState, *oidc.ContinuedSession) {
+	brought, renewed, claims, err := toa.getSessionForRequest(req)
+	if err != nil || brought == nil || !isOfALogin(brought) {
+		return nil, nil
+	}
+
+	if renewed {
+		toa.storeSessionAndAttachCookie(brought, rw)
+	}
+
+	subject, _ := claims["sub"].(string)
+
+	return brought, &oidc.ContinuedSession{Id: brought.Id, Subject: subject}
+}
+
+// stillBrought returns the session a login goes on with, as its state names it to the callback, where the browser
+// at the callback holds that session, and nil where it does not. That browser need not be the one that started
+// the login, and it may have let go of the session since: another browser, be it of the same subject, has a
+// session and an id of its own, and a session that is logged out leaves its id to no later one.
+func (toa *TraefikOidcAuth) stillBrought(req *http.Request, continues *oidc.ContinuedSession) *oidc.ContinuedSession {
+	if continues == nil {
+		return nil
+	}
+
+	if held := toa.heldSession(req); held == nil || held.Id != continues.Id {
+		return nil
+	}
+
+	return continues
+}
+
+// heldSession returns the session the cookie of a request keeps, as it is kept there, or nil where the request
+// has no such cookie or it is none of ours. Nothing is asked of the provider about it.
+func (toa *TraefikOidcAuth) heldSession(req *http.Request) *session.SessionState {
+	sessionTicket, err := readChunkedCookie(req, getSessionCookieName(toa.Config))
+	if err != nil || sessionTicket == "" {
+		return nil
+	}
+
+	held, err := toa.SessionStorage.TryGetSession(toa.logger, toa.Config, sessionTicket)
+	if err != nil {
+		return nil
+	}
+
+	return held
+}
+
+// sessionIdOf returns the id of the session a completed login makes: the one of the session the login goes on
+// with, where it is of the same subject, and a new one for every other login, so that nothing kept under the id
+// of one subject's session comes to another.
+func sessionIdOf(state *oidc.OidcState, claims map[string]interface{}) string {
+	subject, _ := claims["sub"].(string)
+
+	if state.Continues != nil && subject != "" && subject == state.Continues.Subject {
+		return state.Continues.Id
+	}
+
+	return session.GenerateSessionId()
+}
+
+// loginScopes returns the scopes a request to the LoginUri asks its login for (AllowLoginScopes), space-separated
+// and with openid first, or "" where the login asks for the configured Scopes: the setting is off, or neither the
+// request nor the session it steps up from has a list of its own. The request names its scopes in `scope`, or
+// none for the configured ones. A login that steps up asks as well for the ones the session its browser brings
+// was asked with.
+func (toa *TraefikOidcAuth) loginScopes(req *http.Request, brought *session.SessionState, stepUp bool) string {
+	if !toa.Config.AllowLoginScopes {
+		return ""
+	}
+
+	scopes := strings.Fields(req.URL.Query().Get("scope"))
+
+	if stepUp && brought != nil {
+		held := strings.Fields(brought.Scopes)
+		if len(scopes) > 0 || len(held) > 0 {
+			scopes = withScopes(toa.orConfiguredScopes(scopes), toa.orConfiguredScopes(held))
+		}
+	}
+
+	if len(scopes) == 0 {
+		return ""
+	}
+
+	return strings.Join(withScopes([]string{"openid"}, scopes), " ")
+}
+
+// orConfiguredScopes returns the scopes, or the configured Scopes where there are none.
+func (toa *TraefikOidcAuth) orConfiguredScopes(scopes []string) []string {
+	if len(scopes) == 0 {
+		return toa.Config.Scopes
+	}
+
+	return scopes
+}
+
+// withScopes returns the scopes and, after them, those of more that are not among them, each one once.
+func withScopes(scopes []string, more []string) []string {
+	all := []string{}
+	seen := map[string]bool{}
+
+	for _, list := range [][]string{scopes, more} {
+		for _, scope := range list {
+			if !seen[scope] {
+				seen[scope] = true
+				all = append(all, scope)
+			}
+		}
+	}
+
+	return all
 }
 
 // needsDoubleRedirect reports whether the login has to go through the callback URL first, because that's
@@ -753,6 +933,13 @@ func (toa *TraefikOidcAuth) redirectToProvider(rw http.ResponseWriter, req *http
 // redirectToProviderWithRetry is redirectToProvider, but also records in the state whether this login
 // was restarted from the callback (see OidcState.Retried).
 func (toa *TraefikOidcAuth) redirectToProviderWithRetry(rw http.ResponseWriter, req *http.Request, redirectUrl string, isChallenge bool, retried bool) {
+	toa.redirectToProviderAsking(rw, req, redirectUrl, isChallenge, retried, "", nil)
+}
+
+// redirectToProviderAsking is redirectToProviderWithRetry for a login that names its scopes (see
+// OidcState.Scopes); with "" it asks for the configured Scopes. Where the login goes on with a session, it names
+// that one too (see OidcState.Continues).
+func (toa *TraefikOidcAuth) redirectToProviderAsking(rw http.ResponseWriter, req *http.Request, redirectUrl string, isChallenge bool, retried bool, scopes string, continues *oidc.ContinuedSession) {
 	toa.logger.Log(logging.LevelInfo, "Redirecting to OIDC provider...")
 
 	callbackUrl := toa.GetAbsoluteCallbackURL(req).String()
@@ -762,6 +949,12 @@ func (toa *TraefikOidcAuth) redirectToProviderWithRetry(rw http.ResponseWriter, 
 		RedirectUrl: redirectUrl,
 		IsChallenge: isChallenge,
 		Retried:     retried,
+		Scopes:      scopes,
+		Continues:   continues,
+	}
+
+	if scopes == "" {
+		scopes = strings.Join(toa.Config.Scopes, " ")
 	}
 
 	toa.logger.Log(logging.LevelDebug, "AuthorizationEndPoint: %s", toa.DiscoveryDocument.AuthorizationEndpoint)
@@ -775,7 +968,7 @@ func (toa *TraefikOidcAuth) redirectToProviderWithRetry(rw http.ResponseWriter, 
 
 	urlValues := url.Values{
 		"response_type": {"code"},
-		"scope":         {strings.Join(toa.Config.Scopes, " ")},
+		"scope":         {scopes},
 		"client_id":     {toa.Config.Provider.ClientId},
 		"redirect_uri":  {callbackUrl},
 		"resource":      toa.Config.RequestedResources,
@@ -841,6 +1034,12 @@ func (toa *TraefikOidcAuth) redirectToProviderWithRetry(rw http.ResponseWriter, 
 }
 
 func (toa *TraefikOidcAuth) doubleRedirectToProvider(rw http.ResponseWriter, req *http.Request, redirectUrl string, isChallenge bool) {
+	toa.doubleRedirectToProviderAsking(rw, req, redirectUrl, isChallenge, "", nil)
+}
+
+// doubleRedirectToProviderAsking is doubleRedirectToProvider for a login that names its scopes and the session
+// it goes on with.
+func (toa *TraefikOidcAuth) doubleRedirectToProviderAsking(rw http.ResponseWriter, req *http.Request, redirectUrl string, isChallenge bool, scopes string, continues *oidc.ContinuedSession) {
 	toa.logger.Log(logging.LevelInfo, "Redirecting to OIDC provider via callback URL...")
 
 	callbackUrl := toa.GetAbsoluteCallbackURL(req)
@@ -849,6 +1048,8 @@ func (toa *TraefikOidcAuth) doubleRedirectToProvider(rw http.ResponseWriter, req
 		Action:      "RedirectThenLogin",
 		RedirectUrl: redirectUrl,
 		IsChallenge: isChallenge,
+		Scopes:      scopes,
+		Continues:   continues,
 	}
 
 	stateBase64, err := oidc.EncodeState(&state, toa.Config.Secret)

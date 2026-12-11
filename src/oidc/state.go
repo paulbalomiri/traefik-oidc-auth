@@ -28,11 +28,26 @@ type OidcState struct {
 	// regardless of which middleware instance's rules end up handling the callback.
 	IsChallenge bool `json:"is_challenge"`
 
+	// The scopes this login asks for, space-separated, where the login request or the session of its
+	// browser named them (AllowLoginScopes); empty for the configured Scopes. Carried through the callback
+	// so that the session can keep the list, and so that a login restarted from the callback asks for it again.
+	Scopes string `json:"sc,omitempty"`
+
+	// The session this login goes on with: the one its browser brought to the LoginUri. The callback follows it
+	// only for a browser that holds that session.
+	Continues *ContinuedSession `json:"co,omitempty"`
+
 	// Set when this login was restarted from the callback, either because the identity provider
 	// reported that the previous login flow had expired, or because the state wasn't bound to the
 	// browser completing it. A login is restarted only once, so the callback cannot turn into a
 	// redirect loop (e.g. when the browser doesn't store the browser binding cookie).
 	Retried bool `json:"retried,omitempty"`
+}
+
+// ContinuedSession names the session a login goes on with: its id, and the subject it is of.
+type ContinuedSession struct {
+	Id      string `json:"id"`
+	Subject string `json:"sub"`
 }
 
 // EncodeState serializes and encrypts the state so it can be safely round-tripped through the
